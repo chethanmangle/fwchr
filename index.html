@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Future HRMS - AI Powered</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <script type="module">
+        // Firebase Imports
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, where } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Firebase Variables (Mandatory Canvas Globals)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth, userId;
+
+        // --- Core Application State & Constants ---
+        const PUBLIC_COLLECTION_PATH = `/artifacts/${appId}/public/data/hrms_users`;
+        let userRole = 'unknown';
+        let userData = {};
+        const loadingElement = document.getElementById('loading-indicator');
+        const mainContentElement = document.getElementById('main-content');
+        const dashboardTitleElement = document.getElementById('dashboard-title');
+        const roleIndicatorElement = document.getElementById('role-indicator');
+
+        // --- Utility Functions ---
+
+        /**
+         * Safely converts the base64 audio data (PCM) to a WAV Blob for playback.
+         * NOTE: This function assumes the audio is 16-bit PCM (L16) at a specific sample rate,
+         * as returned by the gemini-2.5-flash-preview-tts model.
+         */
+        const base64ToArrayBuffer = (base64) => {
+            const binaryString = atob(base64);
+            const len = binaryString.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return bytes.buffer;
+        };
+
+        const pcmToWav = (pcm16, sampleRate = 24000) => {
+            const numChannels = 1;
+            const bytesPerSample = 2; // 16-bit PCM
+            const blockAlign = numChannels * bytesPerSample;
+            const byteRate = sampleRate * blockAlign;
+
+            const buffer = new ArrayBuffer(44 + pcm16.length * bytesPerSample);
+            const view = new DataView(buffer);
+            let offset = 0;
+
+            const writeString = (str) => {
+                for (let i = 0; i < str.length; i++) {
+                    view.setUint8(offset++, str.charCodeAt(i));
+                }
+            };
+
+            // RIFF chunk
+            writeString('RIFF');
+            view.setUint32(offset, 36 + pcm16.length * bytesPerSample, true); offset += 4;
+            writeString('WAVE');
+
+            // fmt chunk
+            writeString('fmt ');
+            view.setUint32(offset, 16, true); offset += 4;      // Chunk size
+            view.setUint16(offset, 1, true); offset += 2;        // Audio format (1 for PCM)
+            view.setUint16(offset, numChannels, true); offset += 2;
+            view.setUint32(offset, sampleRate, true); offset += 4;
+            view.setUint32(offset, byteRate, true); offset += 4;
+            view.setUint16(offset, blockAlign, true); offset += 2;
+            view.setUint16(offset, bytesPerSample * 8, true); offset += 2; // Bits per sample
+
+            // data chunk
+            writeString('data');
+            view.setUint32(offset, pcm16.length * bytesPerSample, true); offset += 4;
+
+            // Write PCM data
+            for (let i = 0; i < pcm16.length; i++) {
+                view.setInt16(offset, pcm16[i], true); offset += 2;
+            }
+
+            return new Blob([buffer], { type: 'audio/wav' });
+        };
+
+
+        // --- Firebase/Auth Setup ---
+
+        const initializeFirebase = async () => {
+            try {
+                // setLogLevel('Debug'); // Enable for detailed Firebase logging
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                loadingElement.textContent = 'Authenticating...';
+
+                await new Promise((resolve, reject) => {
+                    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+                        unsubscribe(); // Stop listening after the first state change
+                        if (user) {
+                            userId = user.uid;
+                            resolve();
+                        } else {
+                            if (initialAuthToken) {
+                                await signInWithCustomToken(auth, initialAuthToken);
+                            } else {
+                                await signInAnonymously(auth);
+                            }
+                            // Re-run auth state check to get the final user.
+                            onAuthStateChanged(auth, (finalUser) => {
+                                if (finalUser) {
+                                    userId = finalUser.uid;
+                                    resolve();
+                                } else {
+                                    reject(new Error("Authentication failed."));
+                                }
+                            });
+                        }
+                    }, reject);
+                });
+
+                console.log("Authentication successful. User ID:", userId);
+                await setupUserData();
+
+            } catch (error) {
+                console.error("Firebase Initialization or Auth Error:", error);
+                loadingElement.textContent = `Error: ${error.message}. Check console.`;
+            }
+        };
+
+        const setupUserData = async () => {
+            loadingElement.textContent = 'Fetching user profile...';
+            const userDocRef = doc(db, PUBLIC_COLLECTION_PATH, userId);
+
+            // Use onSnapshot to listen for real-time changes
+            onSnapshot(userDocRef, async (docSnap) => {
+                if (docSnap.exists()) {
+                    userData = docSnap.data();
+                    userRole = userData.role || 'Employee'; // Default to Employee if role missing
+                    console.log("User data loaded:", userData);
+                    renderApp();
+                } else {
+                    console.warn("User profile not found. Creating a default profile.");
+                    await createDefaultUser();
+                }
+            }, (error) => {
+                console.error("Error listening to user data:", error);
+                loadingElement.textContent = 'Error loading profile data.';
+            });
+        };
+
+        const createDefaultUser = async () => {
+            const userDocRef = doc(db, PUBLIC_COLLECTION_PATH, userId);
+            const defaultRole = 'Admin'; // Default the first-time user to Admin for demonstration
+            const defaultData = {
+                role: defaultRole,
+                name: `Demo User (${defaultRole})`,
+                email: `${userId.substring(0, 8)}@futurehrms.com`,
+                team: 'AI Solutions',
+                performance_score: 95,
+                attrition_risk: 'Low',
+                last_login: new Date().toISOString()
+            };
+            userData = defaultData;
+            userRole = defaultRole;
+
+            await setDoc(userDocRef, defaultData);
+            console.log("Default user profile created.");
+        };
+
+        // --- Component Rendering Functions ---
+
+        const renderApp = () => {
+            loadingElement.classList.add('hidden');
+            mainContentElement.classList.remove('hidden');
+
+            const role = userRole;
+            let dashboardHtml = '';
+            let title = '';
+
+            roleIndicatorElement.innerHTML = `
+                <span class="text-sm font-medium">Logged in as:</span>
+                <span class="ml-2 px-3 py-1 rounded-full text-white font-bold
+                    ${role === 'Admin' ? 'bg-indigo-600' :
+                       role === 'Manager' ? 'bg-teal-600' :
+                       role === 'Recruiter' ? 'bg-orange-600' : 'bg-gray-600'}">
+                    ${role}
+                </span>
+            `;
+
+            switch (role) {
+                case 'Admin':
+                    title = 'Management Admin Dashboard (Company-Wide)';
+                    dashboardHtml = renderAdminDashboard();
+                    break;
+                case 'Manager':
+                    title = 'Senior Manager Dashboard (Team Overview)';
+                    dashboardHtml = renderManagerDashboard();
+                    break;
+                case 'Recruiter':
+                    title = 'HR Recruiter Dashboard (Recruitment Focus)';
+                    dashboardHtml = renderRecruiterDashboard();
+                    break;
+                case 'Employee':
+                default:
+                    title = 'Employee Self-Service Dashboard (Personal)';
+                    dashboardHtml = renderEmployeeDashboard();
+                    break;
+            }
+
+            dashboardTitleElement.textContent = title;
+            document.getElementById('dashboard-view').innerHTML = dashboardHtml;
+            setupEventListeners();
+        };
+
+        const renderCard = (title, content, iconClass, colorClass) => `
+            <div class="bg-white p-6 rounded-xl shadow-lg border-t-4 ${colorClass} transition duration-300 hover:shadow-xl">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-lg font-semibold text-gray-700">${title}</h3>
+                    <i class="${iconClass} text-2xl ${colorClass.replace('border-t-4', 'text-')}" aria-hidden="true"></i>
+                </div>
+                <p class="mt-4 text-3xl font-extrabold text-gray-900">${content}</p>
+            </div>
+        `;
+
+        // --- DASHBOARD IMPLEMENTATIONS ---
+
+        const renderAdminDashboard = () => {
+            return `
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+                    ${renderCard('Total Employees', '5,120', 'fas fa-users', 'border-t-4 border-indigo-500')}
+                    ${renderCard('Open Requisitions', '78', 'fas fa-briefcase', 'border-t-4 border-yellow-500')}
+                    ${renderCard('Attrition Risk (High)', '12%', 'fas fa-chart-line', 'border-t-4 border-red-500')}
+                    ${renderCard('Avg. Performance Score', '87.4', 'fas fa-trophy', 'border-t-4 border-green-500')}
+                </div>
+                <h2 class="text-xl font-bold text-gray-800 mb-4">AI Insight: High-Risk Employees</h2>
+                <div class="bg-white p-6 rounded-xl shadow-lg">
+                    <p class="text-sm text-gray-500 mb-4">Based on predictive modeling (low engagement, recent pay discrepancies, and high workload).</p>
+                    <ul class="space-y-3">
+                        <li class="flex items-center justify-between p-3 bg-red-50 rounded-lg">
+                            <span class="font-medium text-red-700">Jane Doe (ID: 1002)</span>
+                            <span class="text-xs font-semibold px-2 py-0.5 bg-red-200 text-red-800 rounded-full">92% Risk</span>
+                        </li>
+                        <li class="flex items-center justify-between p-3 bg-yellow-50 rounded-lg">
+                            <span class="font-medium text-yellow-700">Mark Smith (ID: 4056)</span>
+                            <span class="text-xs font-semibold px-2 py-0.5 bg-yellow-200 text-yellow-800 rounded-full">65% Risk</span>
+                        </li>
+                    </ul>
+                </div>
+            `;
+        };
+
+        const renderManagerDashboard = () => {
+            return `
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-8">
+                    ${renderCard('Team Size', '14', 'fas fa-user-friends', 'border-t-4 border-teal-500')}
+                    ${renderCard('Pending Leave Approvals', '3', 'fas fa-clock', 'border-t-4 border-blue-500')}
+                    ${renderCard('Team Avg. Performance', '91', 'fas fa-star', 'border-t-4 border-pink-500')}
+                </div>
+                <h2 class="text-xl font-bold text-gray-800 mb-4">Team Performance Tracker</h2>
+                <div class="bg-white p-6 rounded-xl shadow-lg overflow-x-auto">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Name</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Role</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Score</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Risk</th>
+                            </tr>
+                        </thead>
+                        <tbody class="bg-white divide-y divide-gray-200">
+                            ${[
+                                { name: 'Alice', score: 95, risk: 'Low' },
+                                { name: 'Bob', score: 78, risk: 'Medium' },
+                                { name: 'Charlie', score: 92, risk: 'Low' },
+                                { name: 'Diana', score: 65, risk: 'High' }
+                            ].map(e => `
+                                <tr>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">${e.name}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">Software Engineer</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${e.score}%</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm">
+                                        <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${e.risk === 'High' ? 'bg-red-100 text-red-800' : e.risk === 'Medium' ? 'bg-yellow-100 text-yellow-800' : 'bg-green-100 text-green-800'}">
+                                            ${e.risk}
+                                        </span>
+                                    </td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        };
+
+        const renderRecruiterDashboard = () => {
+            return `
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+                    ${renderCard('Active Jobs', '12', 'fas fa-briefcase', 'border-t-4 border-orange-500')}
+                    ${renderCard('Candidates in Pipeline', '215', 'fas fa-funnel-dollar', 'border-t-4 border-purple-500')}
+                    ${renderCard('AI Screenings Today', '45', 'fas fa-robot', 'border-t-4 border-cyan-500')}
+                </div>
+
+                <!-- Resume Screening Component -->
+                <div class="bg-white p-6 rounded-xl shadow-lg">
+                    <h2 class="text-xl font-bold text-gray-800 mb-4 flex items-center">
+                        <i class="fas fa-magic mr-2 text-indigo-500"></i> AI-Driven Resume Screening
+                    </h2>
+                    <p class="text-sm text-gray-500 mb-4">Upload a resume and job description to get an immediate, unbiased match score.</p>
+                    <div class="space-y-4">
+                        <textarea id="jd-input" rows="5" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" placeholder="Paste Job Description (JD) here..."></textarea>
+                        <input type="file" id="resume-file" accept=".pdf,.doc,.docx" class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100">
+                        <button id="screen-btn" class="w-full bg-indigo-600 text-white font-semibold py-2 rounded-lg hover:bg-indigo-700 transition duration-150 flex items-center justify-center disabled:opacity-50" disabled>
+                            <i class="fas fa-spinner fa-spin mr-2 hidden" id="spinner"></i>
+                            <span id="button-text">Analyze Resume</span>
+                        </button>
+                    </div>
+                    <div id="ai-result" class="mt-6 p-4 bg-gray-50 rounded-lg border border-gray-200 hidden">
+                        <h3 class="font-bold text-gray-700 mb-2">Analysis Result:</h3>
+                        <p id="match-score" class="text-2xl font-extrabold text-green-600"></p>
+                        <p id="key-skills" class="text-sm text-gray-600 mt-2"></p>
+                    </div>
+                </div>
+
+                <!-- AI Voice Interaction Placeholder -->
+                <div class="bg-white p-6 rounded-xl shadow-lg mt-8">
+                    <h2 class="text-xl font-bold text-gray-800 mb-4 flex items-center">
+                        <i class="fas fa-microphone mr-2 text-fuchsia-500"></i> AI Conversation Screening
+                    </h2>
+                    <p class="text-sm text-gray-500 mb-4">TTS Generation for Candidate Dialogue (e.g., salary/availability check).</p>
+                    <div class="space-y-4">
+                        <textarea id="tts-input" rows="2" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-fuchsia-500 focus:border-fuchsia-500" placeholder="Enter text for the candidate screening bot to say (e.g., 'Tell me about your prior experience with Python.')"></textarea>
+                        <button id="tts-btn" class="w-full bg-fuchsia-600 text-white font-semibold py-2 rounded-lg hover:bg-fuchsia-700 transition duration-150 flex items-center justify-center disabled:opacity-50">
+                            <i class="fas fa-volume-up mr-2"></i> Generate TTS Audio
+                        </button>
+                        <audio id="tts-audio-player" controls class="w-full hidden"></audio>
+                    </div>
+                </div>
+            `;
+        };
+
+        const renderEmployeeDashboard = () => {
+            return `
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-8">
+                    ${renderCard('Your Performance Score', `${userData.performance_score}%`, 'fas fa-chart-bar', 'border-t-4 border-blue-500')}
+                    ${renderCard('Leave Balance (Days)', '18.5', 'fas fa-calendar-check', 'border-t-4 border-lime-500')}
+                    ${renderCard('Team', userData.team, 'fas fa-people-carry', 'border-t-4 border-yellow-500')}
+                </div>
+
+                <div class="bg-white p-6 rounded-xl shadow-lg">
+                    <h2 class="text-xl font-bold text-gray-800 mb-4">My Information</h2>
+                    <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                        <div class="font-medium text-gray-600">Name:</div><div class="text-gray-900">${userData.name}</div>
+                        <div class="font-medium text-gray-600">Email:</div><div class="text-gray-900">${userData.email}</div>
+                        <div class="font-medium text-gray-600">User ID (for sharing):</div><div class="text-gray-900 font-mono text-xs break-all">${userId}</div>
+                        <div class="font-medium text-gray-600">Attrition Risk:</div>
+                        <div class="${userData.attrition_risk === 'High' ? 'text-red-600' : 'text-green-600'} font-bold">
+                            ${userData.attrition_risk}
+                        </div>
+                    </dl>
+                </div>
+            `;
+        };
+
+        // --- Event Listeners and Logic ---
+
+        const setupEventListeners = () => {
+            if (userRole === 'Recruiter') {
+                document.getElementById('screen-btn').addEventListener('click', handleResumeScreening);
+                document.getElementById('jd-input').addEventListener('input', checkScreeningEligibility);
+                document.getElementById('resume-file').addEventListener('change', checkScreeningEligibility);
+                document.getElementById('tts-btn').addEventListener('click', handleTtsGeneration);
+                document.getElementById('tts-input').addEventListener('input', checkTtsEligibility);
+                checkScreeningEligibility(); // Initial check
+
+                // Check TTS eligibility
+                const ttsInput = document.getElementById('tts-input');
+                const ttsButton = document.getElementById('tts-btn');
+                function checkTtsEligibility() {
+                    ttsButton.disabled = ttsInput.value.trim().length === 0;
+                }
+                checkTtsEligibility();
+            }
+        };
+
+        const checkScreeningEligibility = () => {
+            const jdInput = document.getElementById('jd-input');
+            const resumeFile = document.getElementById('resume-file');
+            const screenBtn = document.getElementById('screen-btn');
+
+            if (jdInput.value.trim().length > 100 && resumeFile.files.length > 0) {
+                screenBtn.disabled = false;
+            } else {
+                screenBtn.disabled = true;
+            }
+        };
+
+        const handleResumeScreening = () => {
+            const screenBtn = document.getElementById('screen-btn');
+            const buttonText = document.getElementById('button-text');
+            const spinner = document.getElementById('spinner');
+            const aiResult = document.getElementById('ai-result');
+            const matchScore = document.getElementById('match-score');
+            const keySkills = document.getElementById('key-skills');
+
+            // Simulate loading state
+            screenBtn.disabled = true;
+            spinner.classList.remove('hidden');
+            buttonText.textContent = 'Analyzing...';
+            aiResult.classList.add('hidden');
+
+            setTimeout(() => {
+                // Mock AI analysis logic
+                const jdText = document.getElementById('jd-input').value;
+                const fileName = document.getElementById('resume-file').files[0].name;
+
+                let score = 0;
+                let skills = [];
+
+                if (jdText.toLowerCase().includes('python') && fileName.toLowerCase().includes('smith')) {
+                    score = Math.floor(Math.random() * (95 - 80 + 1)) + 80;
+                    skills = ['Python (Expert)', 'Django/Flask', 'Machine Learning', 'NLP'];
+                } else if (jdText.toLowerCase().includes('java')) {
+                    score = Math.floor(Math.random() * (75 - 50 + 1)) + 50;
+                    skills = ['Java/Spring', 'Microservices', 'Database Design'];
+                } else {
+                    score = Math.floor(Math.random() * (45 - 20 + 1)) + 20;
+                    skills = ['General Office Skills', 'Communication'];
+                }
+
+                // Update UI with results
+                matchScore.textContent = `${score}% Match Score`;
+                matchScore.className = `text-2xl font-extrabold ${score >= 80 ? 'text-green-600' : score >= 50 ? 'text-yellow-600' : 'text-red-600'}`;
+                keySkills.innerHTML = `**Extracted Keywords:** ${skills.join(', ')} (from ${fileName})`;
+
+                // Restore button state
+                spinner.classList.add('hidden');
+                buttonText.textContent = 'Analyze Resume';
+                aiResult.classList.remove('hidden');
+                screenBtn.disabled = false;
+
+            }, 2500); // Simulate 2.5 seconds of ML processing
+        };
+
+
+        // --- TTS Implementation ---
+
+        const handleTtsGeneration = async () => {
+            const ttsInput = document.getElementById('tts-input');
+            const ttsButton = document.getElementById('tts-btn');
+            const audioPlayer = document.getElementById('tts-audio-player');
+            const originalButtonHtml = ttsButton.innerHTML;
+            const textToSpeak = ttsInput.value.trim();
+
+            if (!textToSpeak) return;
+
+            // 1. Set Loading State
+            ttsButton.disabled = true;
+            ttsButton.innerHTML = '<i class="fas fa-sync-alt fa-spin mr-2"></i> Generating Audio...';
+            audioPlayer.classList.add('hidden');
+            audioPlayer.pause();
+            audioPlayer.removeAttribute('src');
+
+            try {
+                // 2. Prepare API Call (Exponential Backoff not explicitly coded here for brevity, but recommended)
+                const payload = {
+                    contents: [{
+                        parts: [{ text: `Say in a professional but friendly tone: ${textToSpeak}` }]
+                    }],
+                    generationConfig: {
+                        responseModalities: ["AUDIO"],
+                        speechConfig: {
+                            voiceConfig: {
+                                prebuiltVoiceConfig: { voiceName: "Kore" } // Using Kore (Firm) voice
+                            }
+                        }
+                    },
+                };
+                // NOTE: Using gemini-2.5-flash-preview-tts model for TTS
+                const apiKey = "";
+                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+
+                let response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                     const errorData = await response.json();
+                     throw new Error(errorData.error.message || `API call failed with status ${response.status}`);
+                }
+
+                const result = await response.json();
+                const part = result?.candidates?.[0]?.content?.parts?.[0];
+                const audioData = part?.inlineData?.data;
+                const mimeType = part?.inlineData?.mimeType; // Should be audio/L16;rate=24000
+
+                if (!audioData || !mimeType || !mimeType.startsWith("audio/L16")) {
+                    throw new Error("Invalid or missing audio data in response.");
+                }
+
+                const sampleRateMatch = mimeType.match(/rate=(\d+)/);
+                const sampleRate = sampleRateMatch ? parseInt(sampleRateMatch[1], 10) : 24000;
+
+                // 3. Convert PCM to WAV
+                const pcmData = base64ToArrayBuffer(audioData);
+                const pcm16 = new Int16Array(pcmData);
+                const wavBlob = pcmToWav(pcm16, sampleRate);
+                const audioUrl = URL.createObjectURL(wavBlob);
+
+                // 4. Update Player
+                audioPlayer.src = audioUrl;
+                audioPlayer.classList.remove('hidden');
+                audioPlayer.play();
+
+            } catch (error) {
+                console.error("TTS Generation Error:", error);
+                const messageBox = document.getElementById('message-box');
+                messageBox.classList.remove('hidden');
+                messageBox.textContent = `TTS Error: ${error.message}. Please check the console.`;
+            } finally {
+                // 5. Reset Button State
+                ttsButton.innerHTML = originalButtonHtml;
+                ttsButton.disabled = false;
+            }
+        };
+
+        // --- Start Application ---
+        document.addEventListener('DOMContentLoaded', initializeFirebase);
+    </script>
+    <!-- Font Awesome for Icons (Required for modern look) -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css" xintegrity="sha512-Fo3rlrZj/k7ujTnHg4CGR2D7kSs0v4LLanw2qksYuGWY2e9k2tF+yJvK/t/R/J/Q2F9ZlVlV3tF/YQdK/fWnQ==" crossorigin="anonymous" referrerpolicy="no-referrer" />
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6; /* Light gray background */
+        }
+        .main-container {
+            min-height: 100vh;
+        }
+    </style>
+</head>
+<body>
+
+<div class="main-container flex flex-col">
+    <!-- Navbar -->
+    <header class="bg-white shadow-md">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex justify-between items-center">
+            <div class="flex items-center">
+                <i class="fas fa-cogs text-3xl text-indigo-600 mr-3"></i>
+                <h1 class="text-2xl font-bold text-gray-800">Future HRMS <span class="hidden sm:inline">- AI Core</span></h1>
+            </div>
+            <div id="role-indicator">
+                <!-- Role indicator inserted here by JS -->
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Content Area -->
+    <main class="flex-grow p-4 sm:p-6 lg:p-8">
+        <div class="max-w-7xl mx-auto">
+            <!-- Loading Indicator -->
+            <div id="loading-indicator" class="text-center py-20 text-indigo-600 font-semibold text-lg">
+                Initializing HRMS platform...
+            </div>
+
+            <!-- Custom Message Box (Replaces alert()) -->
+            <div id="message-box" class="hidden p-4 mb-4 text-sm text-red-700 bg-red-100 rounded-lg" role="alert">
+                An error occurred.
+            </div>
+
+            <!-- Dashboard Content (Initially Hidden) -->
+            <div id="main-content" class="hidden">
+                <div class="mb-6 border-b pb-4">
+                    <h2 id="dashboard-title" class="text-3xl font-extrabold text-gray-900"></h2>
+                    <p class="mt-1 text-sm text-gray-500">Welcome to the AI-Powered HR Management System.</p>
+                </div>
+
+                <div id="dashboard-view">
+                    <!-- Dashboard content is injected here by JS -->
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-gray-800 text-white p-4">
+        <div class="max-w-7xl mx-auto text-center text-sm">
+            &copy; 2025 FWC Technical Hackathon Project. Scalability Target: 5000+ Users.
+        </div>
+    </footer>
+</div>
+
+</body>
+</html>
